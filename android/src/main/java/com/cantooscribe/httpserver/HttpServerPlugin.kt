@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.Build
 import android.util.Base64
 import android.util.Log
+import com.getcapacitor.JSArray
 import com.getcapacitor.JSObject
 import com.getcapacitor.PermissionState
 import com.getcapacitor.Plugin
@@ -20,6 +21,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.URLDecoder
@@ -79,9 +81,7 @@ class HttpServerPlugin : Plugin() {
             }
         }
         if (serverAlreadyRunning) {
-            val ip = localIp()
-            if (ip.isEmpty()) emitNoLanInterfaceWarning()
-            call.resolve(currentResult(ip))
+            call.resolve(buildStartResult())
             return
         }
 
@@ -142,8 +142,7 @@ class HttpServerPlugin : Plugin() {
                 } else {
                     try {
                         val port = if (requestedPort > 0) requestedPort else pickFreePort()
-                        val srv = LocalHttpServer(port)
-                        srv.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
+                        val srv = startHttpServer(port)
                         server = srv
                         currentPort = port
                         isStopping = false
@@ -159,9 +158,7 @@ class HttpServerPlugin : Plugin() {
                 }
             }
             if (serverAlreadyRunning) {
-                val ip = localIp()
-                if (ip.isEmpty()) emitNoLanInterfaceWarning()
-                call.resolve(currentResult(ip))
+                call.resolve(buildStartResult())
                 return
             }
 
@@ -208,9 +205,7 @@ class HttpServerPlugin : Plugin() {
                 return
             }
 
-            val ip = localIp()
-            if (ip.isEmpty()) emitNoLanInterfaceWarning()
-            call.resolve(currentResult(ip))
+            call.resolve(buildStartResult())
         } finally {
             synchronized(stateLock) { isStarting = false }
         }
@@ -301,12 +296,50 @@ class HttpServerPlugin : Plugin() {
 
     // ---------- Internals ----------
 
-    private fun currentResult(ip: String): JSObject {
+    /**
+     * Prefer dual-stack (`::`) so IPv6 clients can connect. Fall back to
+     * IPv4-only (`0.0.0.0`) if the platform rejects an IPv6 wildcard bind.
+     */
+    private fun startHttpServer(port: Int): LocalHttpServer {
+        return try {
+            LocalHttpServer("::", port).also {
+                it.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
+            }
+        } catch (e: IOException) {
+            Log.w(TAG, "IPv6 wildcard bind failed, falling back to IPv4-only: ${e.message}")
+            LocalHttpServer("0.0.0.0", port).also {
+                it.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
+            }
+        }
+    }
+
+    private fun buildStartResult(): JSObject {
+        val candidates = collectAddresses()
+        val ip = candidates
+            .filter { it.isIpv4 && it.score > 0 }
+            .maxByOrNull { it.score }
+            ?.host
+            ?: ""
+        val addresses = candidates
+            .sortedByDescending { it.score }
+            .map { it.host }
+            .distinct()
+        if (ip.isEmpty() && addresses.isEmpty()) {
+            emitNoReachableInterfaceWarning()
+        }
         return JSObject().apply {
             put("port", currentPort)
             put("url", buildUrl(ip, currentPort))
             put("localIp", ip)
+            put("addresses", toJsArray(addresses))
+            put("urls", toJsArray(addresses.map { buildUrl(it, currentPort) }))
         }
+    }
+
+    private fun toJsArray(values: List<String>): JSArray {
+        val arr = JSArray()
+        for (v in values) arr.put(v)
+        return arr
     }
 
     private fun cleanupTempDir() {
@@ -315,8 +348,11 @@ class HttpServerPlugin : Plugin() {
         } catch (_: Throwable) {}
     }
 
-    private fun buildUrl(ip: String, port: Int): String =
-        if (ip.isEmpty()) "" else "http://$ip:$port"
+    private fun buildUrl(ip: String, port: Int): String {
+        if (ip.isEmpty()) return ""
+        val host = if (ip.contains(':')) "[$ip]" else ip
+        return "http://$host:$port"
+    }
 
     private fun pickFreePort(): Int {
         ServerSocket(0).use { socket ->
@@ -325,40 +361,125 @@ class HttpServerPlugin : Plugin() {
         }
     }
 
-    private fun localIp(): String {
-        val candidates = mutableListOf<Pair<Int, String>>() // (score, ip)
+    private data class ScoredAddress(
+        val score: Int,
+        val host: String,
+        val isIpv4: Boolean
+    )
+
+    /**
+     * Collects LAN IPv4 + routable IPv6 (global / ULA), excluding loopback
+     * and link-local. Cellular IPv4 is excluded (score 0 for historical
+     * localIp); cellular IPv6 globals are included with a low score.
+     */
+    private fun collectAddresses(): List<ScoredAddress> {
+        val candidates = mutableListOf<ScoredAddress>()
         try {
-            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return ""
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
             for (iface in ifaces) {
                 if (!iface.isUp || iface.isLoopback || iface.isVirtual) continue
                 val name = iface.name?.lowercase(Locale.ROOT) ?: continue
                 for (addr in iface.inetAddresses) {
-                    if (addr !is Inet4Address) continue
-                    if (addr.isLoopbackAddress || addr.isLinkLocalAddress) continue
-                    val host = addr.hostAddress ?: continue
-                    val score = scoreInterface(name, host)
-                    if (score > 0) candidates += score to host
+                    when (addr) {
+                        is Inet4Address -> {
+                            if (addr.isLoopbackAddress || addr.isLinkLocalAddress) continue
+                            val host = normalizeHost(addr.hostAddress) ?: continue
+                            val score = scoreIpv4(name, host)
+                            if (score > 0) {
+                                candidates += ScoredAddress(score, host, isIpv4 = true)
+                            }
+                        }
+                        is Inet6Address -> {
+                            if (!isRoutableIpv6(addr)) continue
+                            val host = normalizeHost(addr.hostAddress) ?: continue
+                            val score = scoreIpv6(name, addr)
+                            if (score > 0) {
+                                candidates += ScoredAddress(score, host, isIpv4 = false)
+                            }
+                        }
+                    }
                 }
             }
         } catch (_: Throwable) {
-            return ""
+            return emptyList()
         }
-        return candidates.maxByOrNull { it.first }?.second ?: ""
+        return candidates
     }
 
-    private fun scoreInterface(name: String, ipv4: String): Int {
+    /** Strip zone id (`fe80::1%wlan0` → `fe80::1`) and reject empty / IPv4-mapped. */
+    private fun normalizeHost(raw: String?): String? {
+        if (raw.isNullOrEmpty()) return null
+        val host = raw.substringBefore('%')
+        if (host.isEmpty()) return null
+        // Skip IPv4-mapped IPv6 (::ffff:x.x.x.x) — the IPv4 form is listed separately.
+        if (host.startsWith("::ffff:", ignoreCase = true) ||
+            host.startsWith("0:0:0:0:0:ffff:", ignoreCase = true)
+        ) {
+            return null
+        }
+        return host
+    }
+
+    private fun isRoutableIpv6(addr: Inet6Address): Boolean {
+        if (addr.isLoopbackAddress || addr.isLinkLocalAddress || addr.isAnyLocalAddress) return false
+        if (addr.isMulticastAddress) return false
+        // Accept global unicast and ULA (fc00::/7). Exclude deprecated site-local
+        // fec0::/10 via isSiteLocalAddress only when not ULA.
+        if (isUla(addr)) return true
+        if (addr.isSiteLocalAddress) return false
+        return true
+    }
+
+    private fun isUla(addr: Inet6Address): Boolean {
+        val bytes = addr.address ?: return false
+        if (bytes.size < 1) return false
+        return (bytes[0].toInt() and 0xfe) == 0xfc
+    }
+
+    private fun isCellularInterface(name: String): Boolean {
         val cellularPrefixes = listOf("rmnet", "ccmni", "wwan", "pdp_ip", "tun", "dun")
-        if (cellularPrefixes.any { name.startsWith(it) }) return 0
-        if (name == "wlan0" || name == "en0" || name == "en1") return 100
-        if (name.matches(Regex("^eth[0-9]+$"))) return 90
-        if (name.startsWith("ap") || name.startsWith("softap") ||
+        return cellularPrefixes.any { name.startsWith(it) }
+    }
+
+    private fun isWifiInterface(name: String): Boolean =
+        name == "wlan0" || name == "en0" || name == "en1"
+
+    private fun isEthernetInterface(name: String): Boolean =
+        name.matches(Regex("^eth[0-9]+$"))
+
+    private fun isHotspotInterface(name: String): Boolean =
+        name.startsWith("ap") || name.startsWith("softap") ||
             name.startsWith("swlan") || name.startsWith("tether") ||
             name == "wlan1"
-        ) {
-            return 80
+
+    /**
+     * Historical IPv4 scoring for `localIp` / `url`. Cellular IPv4 stays
+     * excluded (score 0).
+     */
+    private fun scoreIpv4(name: String, ipv4: String): Int {
+        if (isCellularInterface(name)) return 0
+        if (isWifiInterface(name)) return 200
+        if (isEthernetInterface(name)) return 190
+        if (isHotspotInterface(name)) return 180
+        if (isRfc1918(ipv4)) return 150
+        return 110
+    }
+
+    /**
+     * IPv6 scoring: Wi‑Fi / Ethernet / hotspot globals above cellular.
+     * ULA is useful on LAN IPv6 but ranked below global unicast on the
+     * same interface class.
+     */
+    private fun scoreIpv6(name: String, addr: Inet6Address): Int {
+        val ula = isUla(addr)
+        val base = when {
+            isWifiInterface(name) -> if (ula) 70 else 100
+            isEthernetInterface(name) -> if (ula) 65 else 90
+            isHotspotInterface(name) -> if (ula) 60 else 80
+            isCellularInterface(name) -> if (ula) 0 else 50 // skip cellular ULA
+            else -> if (ula) 30 else 40
         }
-        if (isRfc1918(ipv4)) return 50
-        return 10
+        return base
     }
 
     private fun isRfc1918(ipv4: String): Boolean {
@@ -370,10 +491,10 @@ class HttpServerPlugin : Plugin() {
             (a == 192 && b == 168)
     }
 
-    private fun emitNoLanInterfaceWarning() {
+    private fun emitNoReachableInterfaceWarning() {
         emitServerError(
-            "No reachable LAN interface (Wi-Fi off, Ethernet absent, " +
-                "hotspot inactive). Server is listening but cannot be reached.",
+            "No reachable interface (no LAN IPv4 and no routable IPv6). " +
+                "Server is listening but cannot be reached from another device.",
             false
         )
     }
@@ -388,7 +509,7 @@ class HttpServerPlugin : Plugin() {
 
     // ---------- NanoHTTPD implementation ----------
 
-    private inner class LocalHttpServer(port: Int) : NanoHTTPD("0.0.0.0", port) {
+    private inner class LocalHttpServer(hostname: String, port: Int) : NanoHTTPD(hostname, port) {
 
         override fun serve(session: IHTTPSession): Response {
             return try {

@@ -1,4 +1,4 @@
-# @cantoo-scribe/capacitor-http-server
+# @cantoo/capacitor-http-server
 
 A generic [Capacitor](https://capacitorjs.com) plugin that exposes a local
 HTTP server on iOS and Android with routing delegated to JavaScript.
@@ -10,10 +10,19 @@ it starts a listener, hands every incoming request to JavaScript via a
 CORS policy — entirely in TypeScript, where it can be tested, updated from
 a hot-reload bundle, and shared across platforms.
 
+## Changelog
+
+### 1.0.7
+
+- `StartResult` adds `addresses` / `urls` (IPv4 LAN + routable IPv6, bracketed
+  IPv6 URLs). `port` / `url` / `localIp` stay the historical IPv4 LAN fields.
+- Android NanoHTTPD binds dual-stack (`::`, IPv4 fallback). iOS GCDWebServer
+  already listens on IPv4 + IPv6.
+
 ## Install
 
 ```bash
-npm install @cantoo-scribe/capacitor-http-server
+npm install @cantoo/capacitor-http-server
 npx cap sync
 ```
 
@@ -77,7 +86,7 @@ incoming connection from other devices.
 A complete, 20-line echo server that returns exactly what it received:
 
 ```ts
-import { HttpServer } from '@cantoo-scribe/capacitor-http-server';
+import { HttpServer } from '@cantoo/capacitor-http-server';
 
 await HttpServer.addListener('request', async (req) => {
   await HttpServer.respond({
@@ -90,21 +99,56 @@ await HttpServer.addListener('request', async (req) => {
   });
 });
 
-const { url } = await HttpServer.start({
+const { url, urls } = await HttpServer.start({
   android: {
     notificationTitle: 'Echo server',
     notificationText: 'Listening for requests',
   },
 });
-console.log('Listening at', url);
+console.log('Primary IPv4 URL', url);
+console.log('All candidate URLs', urls);
 ```
 
 Test it from a laptop on the same network:
 
 ```bash
-curl http://<device-ip>:<port>/ -d 'hello'
+curl http://<device-ipv4>:<port>/ -d 'hello'
 # hello
 ```
+
+### IPv6 / multi-address clients
+
+`start()` always returns the historical IPv4 fields (`url`, `localIp`) plus
+two arrays for multi-homed / IPv6 discovery:
+
+```ts
+const { port, url, localIp, addresses, urls } = await HttpServer.start({ /* … */ });
+
+// Prefer `urls` when encoding a QR or probing reachability (e.g. GET /health).
+// IPv6 entries are already bracketed: "http://[2001:db8::1]:18765"
+for (const candidate of urls) {
+  console.log(candidate);
+}
+```
+
+- `addresses` — bare IPs only (no scheme/port), sorted by score
+  (Wi‑Fi IPv4 → Ethernet → hotspot → IPv6 Wi‑Fi → IPv6 cellular, …).
+- Excludes loopback and link-local (`169.254.0.0/16`, `fe80::/10`).
+- Includes ULA (`fc00::/7`) when present; includes **global cellular IPv6**
+  (cellular IPv4 stays out of `localIp` / `url` as before).
+
+#### Manual IPv6 check
+
+On the phone, note an IPv6 from `addresses` (or from Settings). From another
+device that shares IPv6 reachability with the phone:
+
+```bash
+# Brackets are required for literal IPv6 hosts in URLs.
+curl -v "http://[2001:db8::1]:18765/health"
+```
+
+The HTTP listener is dual-stack on both platforms (Android binds `::` with
+IPv4 fallback; iOS GCDWebServer opens AF_INET + AF_INET6 sockets).
 
 ### Handling errors
 
@@ -292,11 +336,13 @@ Remove every listener registered on this plugin.
 
 #### StartResult
 
-| Prop          | Type                | Description                                                                                                                                                                                                                                                                                                            |
-| ------------- | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **`port`**    | <code>number</code> | Chosen port (same as options.port when provided).                                                                                                                                                                                                                                                                      |
-| **`url`**     | <code>string</code> | Full URL, e.g. "http://192.168.1.42:49281". **Empty string** when no LAN-reachable interface was found (e.g. cellular only). The server is still listening on the port, but cannot be reached by a peer LAN device. A `server-error` event with `fatal: false` is emitted in that case so consumers can warn the user. |
-| **`localIp`** | <code>string</code> | Primary LAN IPv4. **Empty string** when no LAN-reachable interface was found. See `url`.                                                                                                                                                                                                                               |
+| Prop            | Type                             | Description                                                                                                                                                                                                                                                                                                                                                                        |
+| --------------- | -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`port`**      | <code>number</code>              | Chosen port (same as options.port when provided).                                                                                                                                                                                                                                                                                                                                  |
+| **`url`**       | <code>string</code>              | URL IPv4 LAN principale (comportement historique). Ex: "http://192.168.1.42:49281". **Empty string** when no LAN-reachable IPv4 interface was found (e.g. cellular only). The server is still listening on the port. Prefer `urls` when you need IPv6 or multiple candidates. A `server-error` event with `fatal: false` is emitted when both `localIp` and `addresses` are empty. |
+| **`localIp`**   | <code>string</code>              | Primary LAN IPv4 (comportement historique). **Empty string** when no LAN-reachable IPv4 interface was found. See `url`.                                                                                                                                                                                                                                                            |
+| **`addresses`** | <code>Array&lt;string&gt;</code> | All candidate IP addresses for reaching the server, without port or scheme. Includes LAN IPv4 plus routable IPv6 (global and ULA). Ex: `["192.168.1.42", "2001:db8::1"]`. Excludes loopback and link-local (`fe80::/10`, `169.254.0.0/16`). Sorted by reachability score (Wi‑Fi IPv4 first, then Ethernet, hotspot, then IPv6, with cellular IPv6 last).                           |
+| **`urls`**      | <code>Array&lt;string&gt;</code> | Ready-to-use HTTP URLs for each entry in `addresses`. IPv6 hosts are bracketed: `"http://[2001:db8::1]:18765"`.                                                                                                                                                                                                                                                                    |
 
 
 #### HttpResponse
@@ -364,6 +410,12 @@ as <a href="#httpmethod">`HttpMethod`</a> for convenience of the common cases.
 - **No WebSocket support** (tracked separately; out of scope here).
 - **iOS background.** The server is suspended when the app leaves the
   foreground. A `server-error` event is emitted with `fatal: true`.
+- **IPv4 NAT / CGNAT.** Public IPv4 is almost never reachable end-to-end
+  from another network; use LAN IPv4 or routable IPv6 instead.
+- **Cellular firewalls.** Some mobile carriers block inbound connections
+  even when a global IPv6 is advertised — probe `urls` and expect failures.
+- **Link-local IPv6** is never advertised (`fe80::/10`); peers would need
+  the correct zone id and same L2 segment.
 
 ## License
 

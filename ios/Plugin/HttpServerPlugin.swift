@@ -59,15 +59,12 @@ public class HttpServerPlugin: CAPPlugin {
         if webServer != nil {
             let port = currentPort
             stateLock.unlock()
-            let ip = localIPv4()
-            if ip.isEmpty {
-                emitNoLanInterfaceWarning()
+            let ip = primaryLanIPv4()
+            let addresses = collectAddresses()
+            if ip.isEmpty && addresses.isEmpty {
+                emitNoReachableInterfaceWarning()
             }
-            call.resolve([
-                "port": port,
-                "url": buildStartUrl(ip: ip, port: port),
-                "localIp": ip
-            ])
+            call.resolve(buildStartResult(port: port, localIp: ip, addresses: addresses))
             return
         }
         if isStarting {
@@ -114,6 +111,8 @@ public class HttpServerPlugin: CAPPlugin {
 
             // GCDWebServer reads these options as NSNumber via objectForKey, so
             // wrap the primitives explicitly rather than relying on ObjC bridging.
+            // It already opens both AF_INET and AF_INET6 listening sockets when
+            // BindToLocalhost is false (dual-stack).
             let options: [String: Any] = [
                 GCDWebServerOption_Port: NSNumber(value: port),
                 GCDWebServerOption_BindToLocalhost: NSNumber(value: false),
@@ -127,15 +126,12 @@ public class HttpServerPlugin: CAPPlugin {
             self.isStopping = false
             stateLock.unlock()
 
-            let ip = localIPv4()
-            if ip.isEmpty {
-                emitNoLanInterfaceWarning()
+            let ip = primaryLanIPv4()
+            let addresses = collectAddresses()
+            if ip.isEmpty && addresses.isEmpty {
+                emitNoReachableInterfaceWarning()
             }
-            call.resolve([
-                "port": Int(port),
-                "url": buildStartUrl(ip: ip, port: Int(port)),
-                "localIp": ip
-            ])
+            call.resolve(buildStartResult(port: Int(port), localIp: ip, addresses: addresses))
         } catch {
             call.reject("Failed to start server: \(error.localizedDescription)", nil, error)
         }
@@ -578,77 +574,170 @@ public class HttpServerPlugin: CAPPlugin {
         return UInt16(bigEndian: resultAddr.sin_port)
     }
 
-    private func buildStartUrl(ip: String, port: Int) -> String {
-        ip.isEmpty ? "" : "http://\(ip):\(port)"
+    private func buildStartResult(port: Int, localIp: String, addresses: [String]) -> [String: Any] {
+        [
+            "port": port,
+            "url": buildStartUrl(ip: localIp, port: port),
+            "localIp": localIp,
+            "addresses": addresses,
+            "urls": addresses.map { buildStartUrl(ip: $0, port: port) }
+        ]
     }
 
-    private func emitNoLanInterfaceWarning() {
+    private func buildStartUrl(ip: String, port: Int) -> String {
+        if ip.isEmpty { return "" }
+        let host = ip.contains(":") ? "[\(ip)]" : ip
+        return "http://\(host):\(port)"
+    }
+
+    private func emitNoReachableInterfaceWarning() {
         notifyListeners(
             "server-error",
             data: [
-                "message": "No reachable LAN interface (Wi-Fi off, Ethernet absent, " +
-                    "hotspot inactive). Server is listening but cannot be reached.",
+                "message": "No reachable interface (no LAN IPv4 and no routable IPv6). " +
+                    "Server is listening but cannot be reached from another device.",
                 "fatal": false
             ]
         )
     }
 
-    private func localIPv4() -> String {
-        var candidates: [(score: Int, ip: String)] = []
+    private struct ScoredAddress {
+        let score: Int
+        let host: String
+        let isIpv4: Bool
+    }
+
+    /** Historical primary LAN IPv4 for `localIp` / `url`. */
+    private func primaryLanIPv4() -> String {
+        collectScoredAddresses()
+            .filter { $0.isIpv4 }
+            .max(by: { $0.score < $1.score })?
+            .host ?? ""
+    }
+
+    /** Deduplicated hosts sorted by score (highest first). */
+    private func collectAddresses() -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for candidate in collectScoredAddresses().sorted(by: { $0.score > $1.score }) {
+            if seen.insert(candidate.host).inserted {
+                result.append(candidate.host)
+            }
+        }
+        return result
+    }
+
+    private func collectScoredAddresses() -> [ScoredAddress] {
+        var candidates: [ScoredAddress] = []
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return "" }
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return [] }
         defer { freeifaddrs(ifaddr) }
 
         var ptr: UnsafeMutablePointer<ifaddrs>? = first
         while let cur = ptr {
+            defer { ptr = cur.pointee.ifa_next }
             let iface = cur.pointee
-            guard let ifaAddr = iface.ifa_addr else {
-                ptr = iface.ifa_next
-                continue
-            }
+            guard let ifaAddr = iface.ifa_addr else { continue }
             let flags = Int32(bitPattern: iface.ifa_flags)
             let family = ifaAddr.pointee.sa_family
             let isUp = (flags & IFF_UP) != 0
             let isRunning = (flags & IFF_RUNNING) != 0
             let isLoopback = (flags & IFF_LOOPBACK) != 0
-            if family == UInt8(AF_INET), isUp, isRunning, !isLoopback {
-                let name = String(cString: iface.ifa_name)
-                var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                let res = getnameinfo(
-                    ifaAddr,
-                    socklen_t(ifaAddr.pointee.sa_len),
-                    &hostname,
-                    socklen_t(hostname.count),
-                    nil,
-                    0,
-                    NI_NUMERICHOST
-                )
-                if res == 0 {
-                    let ip = String(cString: hostname)
-                    if ip.hasPrefix("169.254.") {
-                        ptr = iface.ifa_next
-                        continue
-                    }
-                    let score = scoreInterface(name: name, ipv4: ip)
-                    if score > 0 {
-                        candidates.append((score, ip))
-                    }
+            guard isUp, isRunning, !isLoopback else { continue }
+
+            let name = String(cString: iface.ifa_name)
+            var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            let res = getnameinfo(
+                ifaAddr,
+                socklen_t(ifaAddr.pointee.sa_len),
+                &hostname,
+                socklen_t(hostname.count),
+                nil,
+                0,
+                NI_NUMERICHOST
+            )
+            guard res == 0 else { continue }
+            guard let host = normalizeHost(String(cString: hostname)) else { continue }
+
+            if family == UInt8(AF_INET) {
+                if host.hasPrefix("169.254.") { continue }
+                let score = scoreIpv4(name: name, ipv4: host)
+                if score > 0 {
+                    candidates.append(ScoredAddress(score: score, host: host, isIpv4: true))
+                }
+            } else if family == UInt8(AF_INET6) {
+                // Skip link-local (fe80::/10) and loopback; keep global + ULA.
+                let lower = host.lowercased()
+                if lower.hasPrefix("fe80") || lower == "::1" { continue }
+                if isIpv4MappedIpv6(host) { continue }
+                let ula = isUla(host)
+                // Deprecated site-local fec0::/10 — skip unless ULA (fc00::/7).
+                if lower.hasPrefix("fec") && !ula { continue }
+                let score = scoreIpv6(name: name, ula: ula)
+                if score > 0 {
+                    candidates.append(ScoredAddress(score: score, host: host, isIpv4: false))
                 }
             }
-            ptr = iface.ifa_next
         }
-        return candidates.max(by: { $0.score < $1.score })?.ip ?? ""
+        return candidates
     }
 
-    private func scoreInterface(name: String, ipv4: String) -> Int {
-        let cellularPrefixes = ["pdp_ip", "rmnet", "ccmni", "wwan", "utun", "ipsec"]
-        if cellularPrefixes.contains(where: { name.hasPrefix($0) }) { return 0 }
-        if name == "en0" || name == "en1" { return 100 }
-        if name.hasPrefix("en") { return 90 }
-        if name.hasPrefix("bridge") { return 80 }
+    /** Strip zone id (`fe80::1%en0` → `fe80::1`). */
+    private func normalizeHost(_ raw: String) -> String? {
+        let host = raw.split(separator: "%", maxSplits: 1, omittingEmptySubsequences: false)
+            .first
+            .map(String.init) ?? raw
+        return host.isEmpty ? nil : host
+    }
+
+    private func isIpv4MappedIpv6(_ host: String) -> Bool {
+        let lower = host.lowercased()
+        return lower.hasPrefix("::ffff:") || lower.hasPrefix("0:0:0:0:0:ffff:")
+    }
+
+    /// ULA fc00::/7 — first byte is 0xfc or 0xfd.
+    private func isUla(_ host: String) -> Bool {
+        let lower = host.lowercased()
+        // Compact form: fc… / fd…
+        if lower.hasPrefix("fc") || lower.hasPrefix("fd") { return true }
+        // Expanded leading zeros are uncommon from getnameinfo, but handle them.
+        if lower.hasPrefix("00fc") || lower.hasPrefix("00fd") { return true }
+        return false
+    }
+
+    private func isCellularInterface(_ name: String) -> Bool {
+        ["pdp_ip", "rmnet", "ccmni", "wwan", "utun", "ipsec"].contains { name.hasPrefix($0) }
+    }
+
+    private func isWifiInterface(_ name: String) -> Bool {
+        name == "en0" || name == "en1"
+    }
+
+    private func isEthernetInterface(_ name: String) -> Bool {
+        name.hasPrefix("en") && !isWifiInterface(name)
+    }
+
+    private func isHotspotInterface(_ name: String) -> Bool {
+        name.hasPrefix("bridge")
+    }
+
+    private func scoreIpv4(name: String, ipv4: String) -> Int {
+        if isCellularInterface(name) { return 0 }
         if name.hasPrefix("awdl") || name.hasPrefix("llw") { return 0 }
-        if isRfc1918(ipv4) { return 50 }
-        return 10
+        if isWifiInterface(name) { return 200 }
+        if isEthernetInterface(name) { return 190 }
+        if isHotspotInterface(name) { return 180 }
+        if isRfc1918(ipv4) { return 150 }
+        return 110
+    }
+
+    private func scoreIpv6(name: String, ula: Bool) -> Int {
+        if name.hasPrefix("awdl") || name.hasPrefix("llw") { return 0 }
+        if isWifiInterface(name) { return ula ? 70 : 100 }
+        if isEthernetInterface(name) { return ula ? 65 : 90 }
+        if isHotspotInterface(name) { return ula ? 60 : 80 }
+        if isCellularInterface(name) { return ula ? 0 : 50 }
+        return ula ? 30 : 40
     }
 
     private func isRfc1918(_ ipv4: String) -> Bool {

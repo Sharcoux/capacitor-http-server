@@ -45,19 +45,34 @@ export interface StartResult {
   /** Chosen port (same as options.port when provided). */
   port: number;
   /**
-   * Full URL, e.g. "http://192.168.1.42:49281".
-   * **Empty string** when no LAN-reachable interface was found
-   * (e.g. cellular only). The server is still listening on the port,
-   * but cannot be reached by a peer LAN device. A `server-error` event
-   * with `fatal: false` is emitted in that case so consumers can warn
-   * the user.
+   * URL IPv4 LAN principale (comportement historique).
+   * Ex: "http://192.168.1.42:49281".
+   * **Empty string** when no LAN-reachable IPv4 interface was found
+   * (e.g. cellular only). The server is still listening on the port.
+   * Prefer `urls` when you need IPv6 or multiple candidates.
+   * A `server-error` event with `fatal: false` is emitted when both
+   * `localIp` and `addresses` are empty.
    */
   url: string;
   /**
-   * Primary LAN IPv4. **Empty string** when no LAN-reachable interface
-   * was found. See `url`.
+   * Primary LAN IPv4 (comportement historique). **Empty string** when no
+   * LAN-reachable IPv4 interface was found. See `url`.
    */
   localIp: string;
+  /**
+   * All candidate IP addresses for reaching the server, without port or
+   * scheme. Includes LAN IPv4 plus routable IPv6 (global and ULA).
+   * Ex: `["192.168.1.42", "2001:db8::1"]`.
+   * Excludes loopback and link-local (`fe80::/10`, `169.254.0.0/16`).
+   * Sorted by reachability score (Wi‑Fi IPv4 first, then Ethernet,
+   * hotspot, then IPv6, with cellular IPv6 last).
+   */
+  addresses: Array<string>;
+  /**
+   * Ready-to-use HTTP URLs for each entry in `addresses`.
+   * IPv6 hosts are bracketed: `"http://[2001:db8::1]:18765"`.
+   */
+  urls: Array<string>;
 }
 
 export interface HttpRequestEvent {
